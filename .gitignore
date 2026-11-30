@@ -2,12 +2,6 @@
 node_modules
 /dist
 
-# Server-side deployment scripts (kept only on the server)
-deploy/
-auto_online.sh
-renew_certs.sh
-auto_online.service
-
 # local env files
 .env.local
 .env.*.local

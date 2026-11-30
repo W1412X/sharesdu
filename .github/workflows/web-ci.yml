@@ -6,17 +6,22 @@ on:
       - main
     paths:
       - 'web/**'
+      - 'deploy/**'
       - '.github/workflows/web-ci.yml'
       - '.github/workflows/web-release.yml'
   pull_request:
     paths:
       - 'web/**'
+      - 'deploy/**'
       - '.github/workflows/web-ci.yml'
       - '.github/workflows/web-release.yml'
+  # 手动补部署：仓库没有新提交、或只想重跑某一版 main 时用。
+  workflow_dispatch:
 
 concurrency:
   group: web-ci-${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: true
+  # main 上的部署要串行完成，新提交不能取消正在执行的 SSH 部署。
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
 
 env:
   REGISTRY: ghcr.io
@@ -61,7 +66,7 @@ jobs:
 
   publish-image:
     name: Publish latest Docker image
-    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    if: (github.event_name == 'push' || github.event_name == 'workflow_dispatch') && github.ref == 'refs/heads/main'
     needs: verify
     runs-on: ubuntu-latest
     permissions:
@@ -101,3 +106,120 @@ jobs:
           platforms: linux/amd64
           cache-from: type=gha
           cache-to: type=gha,mode=max
+
+  deploy:
+    name: Deploy production
+    needs: publish-image
+    if: github.ref == 'refs/heads/main' && needs.publish-image.result == 'success'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: read
+    concurrency:
+      group: production-deploy
+      cancel-in-progress: false
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      # ssh-action 用 Go SSH 只按指纹校验，无法指定主机键算法；默认优先级是
+      # ECDSA > RSA > ED25519，而 known_hosts 第一把常是 RSA，直接传会报
+      # host key fingerprint mismatch。这里显式从 known_hosts 里取 ECDSA 指纹。
+      - name: Resolve server host fingerprint
+        id: server_host_key
+        env:
+          SERVER_HOST: ${{ secrets.SERVER_HOST }}
+          SERVER_KNOWN_HOSTS: ${{ secrets.SERVER_KNOWN_HOSTS }}
+          SERVER_ECDSA_FINGERPRINT: SHA256:Gd3e5NB/a0oVEN/UW1Fm7M3I6/dlVaflOJCh2sJA0Io
+        run: |
+          set -eu
+          known_hosts=$(mktemp)
+          trap 'rm -f "$known_hosts"' EXIT
+          printf '%s\n' "$SERVER_KNOWN_HOSTS" > "$known_hosts"
+          fingerprint=$(ssh-keygen -F "$SERVER_HOST" -f "$known_hosts" -l -E sha256 |
+            awk '$2 == "ECDSA" || $NF == "(ECDSA)" {
+              for (i = 1; i <= NF; i++) if ($i ~ /^SHA256:/) { print $i; exit }
+            }')
+          if [ -z "$fingerprint" ]; then
+            echo "::warning::SERVER_KNOWN_HOSTS 未同步 ECDSA 主机键，使用仓库内固定指纹"
+            fingerprint="$SERVER_ECDSA_FINGERPRINT"
+          fi
+          echo "fingerprint=$fingerprint" >> "$GITHUB_OUTPUT"
+
+      # 服务器上的编排以仓库为准，每次部署前同步，避免 compose 漂移。
+      - name: Sync compose file
+        uses: appleboy/scp-action@v0.1.7
+        with:
+          host: ${{ secrets.SERVER_HOST }}
+          username: ${{ secrets.SERVER_USER }}
+          key: ${{ secrets.SERVER_SSH_KEY }}
+          fingerprint: ${{ steps.server_host_key.outputs.fingerprint }}
+          port: 22
+          source: deploy/docker-compose.yml
+          target: /root/sharesdu-deploy
+          strip_components: 1
+          overwrite: true
+          timeout: 10m
+
+      - name: Deploy over SSH
+        uses: appleboy/ssh-action@v1.2.0
+        with:
+          host: ${{ secrets.SERVER_HOST }}
+          username: ${{ secrets.SERVER_USER }}
+          key: ${{ secrets.SERVER_SSH_KEY }}
+          fingerprint: ${{ steps.server_host_key.outputs.fingerprint }}
+          port: 22
+          command_timeout: 10m
+          # script_stop 会在每行后插入 $? 检查，把多行 if/for 拆断；
+          # 关闭后用脚本内的 set -eu 保持失败即停。
+          script_stop: false
+          script: |
+            set -eu
+
+            # 旧的自轮询上线服务已停用；这里幂等兜底，防止它把容器抢回去。
+            systemctl disable --now auto_online.service 2>/dev/null || true
+
+            cd /root/sharesdu-deploy
+            docker compose config --quiet
+            docker compose pull
+
+            # 首次切换：旧容器由 docker run 手工创建，先改名让出容器名和端口。
+            if docker inspect sharesdu >/dev/null 2>&1; then
+              project=$(docker inspect -f '{{ index .Config.Labels "com.docker.compose.project" }}' sharesdu 2>/dev/null || true)
+              if [ "$project" != "sharesdu-deploy" ]; then
+                docker rm -f sharesdu-legacy >/dev/null 2>&1 || true
+                docker stop sharesdu >/dev/null 2>&1 || true
+                docker rename sharesdu sharesdu-legacy
+              fi
+            fi
+
+            if ! docker compose up -d; then
+              echo "===== compose up failed; rollback to legacy container ====="
+              docker compose ps -a || true
+              docker compose logs --tail=100 web || true
+              docker compose down || true
+              if docker inspect sharesdu-legacy >/dev/null 2>&1; then
+                docker rename sharesdu-legacy sharesdu
+                docker start sharesdu || true
+              fi
+              exit 1
+            fi
+
+            # 健康检查：主机 nginx 就是按 https://127.0.0.1:8443 反代的。
+            healthy=0
+            for _ in $(seq 1 40); do
+              if curl -fsS -k --resolve sharesdu.com:8443:127.0.0.1 https://sharesdu.com:8443/ >/dev/null; then
+                healthy=1
+                break
+              fi
+              sleep 3
+            done
+            if [ "$healthy" != "1" ]; then
+              docker compose ps -a
+              docker compose logs --tail=200 web
+              exit 1
+            fi
+
+            docker rm -f sharesdu-legacy >/dev/null 2>&1 || true
+            docker compose ps

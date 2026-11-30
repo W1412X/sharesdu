@@ -1,0 +1,13 @@
+services:
+  web:
+    image: ghcr.io/w1412x/sharesdu-web:latest
+    container_name: sharesdu
+    restart: unless-stopped
+    # 主机 nginx 反代 https://sharesdu.com -> https://127.0.0.1:8443
+    ports:
+      - "127.0.0.1:8080:80"
+      - "127.0.0.1:8443:443"
+    volumes:
+      - /etc/letsencrypt/live/sharesdu.com/fullchain.pem:/etc/ssl/certs/cert.pem:ro
+      - /etc/letsencrypt/live/sharesdu.com/privkey.pem:/etc/ssl/private/privkey.pem:ro
+      - /etc/letsencrypt/live/sharesdu.com/chain.pem:/etc/ssl/certs/chain.pem:ro
