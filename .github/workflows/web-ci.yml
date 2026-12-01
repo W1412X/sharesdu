@@ -177,14 +177,31 @@ jobs:
           script: |
             set -eu
 
-            # 旧的自轮询上线服务已停用；这里幂等兜底，防止它把容器抢回去。
+            echo "== 停用旧的自轮询服务（幂等） =="
             systemctl disable --now auto_online.service 2>/dev/null || true
 
             cd /root/sharesdu-deploy
             docker compose config --quiet
-            docker compose pull
+
+            # 镜像解压偶发 "failed to register layer: exit status 22"（pigz/zlib），
+            # 单次失败就把整次部署打断；这里重试几次，仍失败则退出并保留旧容器。
+            echo "== 拉取镜像（最多 3 次） =="
+            pulled=0
+            for attempt in 1 2 3; do
+              if docker compose pull; then
+                pulled=1
+                break
+              fi
+              echo "拉取第 ${attempt} 次失败，10 秒后重试"
+              sleep 10
+            done
+            if [ "$pulled" != "1" ]; then
+              echo "镜像拉取连续失败，放弃本次部署（旧容器保持在线）"
+              exit 1
+            fi
 
             # 首次切换：旧容器由 docker run 手工创建，先改名让出容器名和端口。
+            echo "== 切换容器 =="
             if docker inspect sharesdu >/dev/null 2>&1; then
               project=$(docker inspect -f '{{ index .Config.Labels "com.docker.compose.project" }}' sharesdu 2>/dev/null || true)
               if [ "$project" != "sharesdu-deploy" ]; then
@@ -195,7 +212,7 @@ jobs:
             fi
 
             if ! docker compose up -d; then
-              echo "===== compose up failed; rollback to legacy container ====="
+              echo "== compose up 失败，回滚到旧容器 =="
               docker compose ps -a || true
               docker compose logs --tail=100 web || true
               docker compose down || true
@@ -207,9 +224,10 @@ jobs:
             fi
 
             # 健康检查：主机 nginx 就是按 https://127.0.0.1:8443 反代的。
+            echo "== 健康检查 =="
             healthy=0
             for _ in $(seq 1 40); do
-              if curl -fsS -k --resolve sharesdu.com:8443:127.0.0.1 https://sharesdu.com:8443/ >/dev/null; then
+              if curl -fsS -k --resolve sharesdu.com:8443:127.0.0.1 https://sharesdu.com:8443/ >/dev/null 2>&1; then
                 healthy=1
                 break
               fi
