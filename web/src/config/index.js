@@ -190,14 +190,6 @@ export const services = [
     icon: 'mdi-swap-horizontal'
   },
   {
-    title:'日常博物馆',
-    link: 'https://moments.sharesdu.com/',
-    description:'日常博物馆，个人摄影记录，记录个人的照片文字记录',
-    category:'生活记录',
-    source:'ShareSDU',
-    icon: 'mdi-camera-outline'
-  },
-  {
     title: '信息服务平台',
     link: 'https://service.sdu.edu.cn',
     description: '山东大学统一信息服务平台，提供各类校园信息服务',
